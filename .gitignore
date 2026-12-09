@@ -1,0 +1,8 @@
+bin/
+obj/
+dist/
+*.pdb
+*.user
+*.suo
+.vs/
+tools/gifsicle-1.97-win64.zip
