@@ -47,7 +47,14 @@ public sealed record CompressionOptions(
     bool StripMetadata = true,
     GifEngineMode EngineMode = GifEngineMode.AutoFast);
 
-public sealed record CompressionProgress(string Message, double Percent);
+public sealed record CompressionProgress(
+    string Message,
+    double Percent,
+    double? EstimatedRemainingSeconds = null,
+    bool IsCalibrating = false,
+    int StepIndex = 0,
+    int TotalSteps = 0,
+    string? StageLabel = null);
 
 public sealed record CompressionResult(
     bool Success,
@@ -257,12 +264,105 @@ public static class GifCompressor
         long bestUnderLen = -1;
         int attemptIdx = 0;
 
-        bool RunAttempt(int? lossy, double? scale, uint? maxDim, int? colors, string label, double pct)
+        double completedWeight = 0.0;
+        double secPerCost = -1.0; // measured real seconds per normalized work unit
+        int stepIdx = 0;
+
+        // Estimate normalized work cost of a single Gifsicle pass
+        static double EstimatePassCost(int? lossy, double? scale, uint? maxDim, uint ow, uint oh)
+        {
+            double s = 1.0;
+            if (maxDim is > 0 && Math.Max(ow, oh) > maxDim.Value)
+                s = (double)maxDim.Value / Math.Max(ow, oh);
+            else if (scale is > 0 and < 0.999)
+                s = scale.Value;
+
+            double areaFactor = Math.Max(0.12, s * s);
+            double lossyFactor = lossy is > 0 ? 1.85 : 1.0;
+            return areaFactor * lossyFactor;
+        }
+
+        // Dynamic remaining passes estimate based on what we already know
+        int plannedTotalSteps = (originalBytes <= targetBytes * 1.35) ? 4 : 5;
+        double expectedRemainingCost = Math.Max(2.0, plannedTotalSteps * 1.4);
+
+        bool RunAttempt(int? lossy, double? scale, uint? maxDim, int? colors, string label, double remainingPassesCostAfter)
         {
             ct.ThrowIfCancellationRequested();
-            progress?.Report(new(label, pct));
+            stepIdx++;
+            plannedTotalSteps = Math.Max(plannedTotalSteps, stepIdx + (remainingPassesCostAfter > 0.1 ? 1 : 0));
+
+            double passCost = EstimatePassCost(lossy, scale, maxDim, origW, origH);
+            double expectedPassSec = secPerCost > 0 ? Math.Max(0.4, passCost * secPerCost) : -1.0;
+            double totalEstCost = Math.Max(completedWeight + passCost + remainingPassesCostAfter, 0.01);
+
+            var passSw = Stopwatch.StartNew();
+
+            void EmitTick()
+            {
+                double elapsed = passSw.Elapsed.TotalSeconds;
+                double frac;
+                double? etaRem;
+                bool calibrating = secPerCost <= 0;
+
+                if (expectedPassSec > 0)
+                {
+                    // Smooth honest fraction within this pass (capped at 94% until the process actually exits)
+                    frac = Math.Min(0.94, elapsed / expectedPassSec);
+                    double passRem = Math.Max(0.2, expectedPassSec - elapsed);
+                    etaRem = passRem + remainingPassesCostAfter * secPerCost;
+                }
+                else
+                {
+                    // First pass: keep modest asymptotic progress without claiming a fake ETA
+                    frac = Math.Min(0.75, 1.0 - Math.Exp(-elapsed / 12.0));
+                    etaRem = null;
+                }
+
+                // Map overall weight strictly into [6%, 98%] so 100% only fires when output is saved
+                double pct = 6.0 + 92.0 * ((completedWeight + passCost * frac) / totalEstCost);
+                progress?.Report(new CompressionProgress(
+                    label,
+                    Math.Clamp(pct, 6.0, 98.0),
+                    etaRem,
+                    calibrating,
+                    stepIdx,
+                    plannedTotalSteps,
+                    $"Pass {stepIdx}/{plannedTotalSteps}"));
+            }
+
+            EmitTick();
+            using var tickTimer = new Timer(_ => EmitTick(), null, TimeSpan.FromMilliseconds(220), TimeSpan.FromMilliseconds(220));
+
             string candidate = Path.Combine(workDir, $"g_{attemptIdx++}.gif");
-            bool ok = GifsicleRunner.Run(workingInput, candidate, optimizeLevel: 3, lossy: lossy, scale: scale, maxDimension: maxDim, colors: colors, cancellationToken: ct);
+            bool ok;
+            try
+            {
+                ok = GifsicleRunner.Run(workingInput, candidate, optimizeLevel: 3, lossy: lossy, scale: scale, maxDimension: maxDim, colors: colors, cancellationToken: ct);
+            }
+            finally
+            {
+                tickTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                passSw.Stop();
+            }
+
+            double actualSec = Math.Max(0.15, passSw.Elapsed.TotalSeconds);
+            double sampleRate = actualSec / Math.Max(0.08, passCost);
+            secPerCost = secPerCost <= 0 ? sampleRate : (secPerCost * 0.35 + sampleRate * 0.65);
+            completedWeight += passCost;
+
+            double postTotalCost = Math.Max(completedWeight + remainingPassesCostAfter, 0.01);
+            double postPct = 6.0 + 92.0 * (completedWeight / postTotalCost);
+            double postEta = Math.Max(0.0, remainingPassesCostAfter * secPerCost);
+            progress?.Report(new CompressionProgress(
+                label,
+                Math.Clamp(postPct, 6.0, 98.0),
+                remainingPassesCostAfter > 0.05 ? postEta : 0.2,
+                false,
+                stepIdx,
+                plannedTotalSteps,
+                $"Pass {stepIdx}/{plannedTotalSteps}"));
+
             if (!ok) return false;
 
             long len = new FileInfo(candidate).Length;
@@ -279,22 +379,62 @@ public static class GifCompressor
         }
 
         uint? capDim = options.MaxDimension > 0 ? options.MaxDimension : null;
+        bool tryLosslessFirst = originalBytes <= targetBytes * 1.35;
 
-        // 1. Lossless -O3 (with optional maxDim)
-        if (RunAttempt(null, null, capDim, null, "Gifsicle: Lossless -O3 optimization...", 25))
-            return FinalizeGifsicle(originalInputPath, outputPath, bestUnderPath!, originalBytes, originalFrames, sw, progress);
-
-        // 2. Full resolution, all frames, try lossy=25 then lossy=95
-        if (RunAttempt(25, null, capDim, null, "Gifsicle: Light lossy (full res)...", 35))
+        // 1. Lossless -O3 (only when reasonably close to target size to avoid wasting time on huge GIFs)
+        if (tryLosslessFirst)
         {
-            // Already fits at lossy=25! Try lossy=10 to get even closer to targetBytes
-            RunAttempt(10, null, capDim, null, "Gifsicle: Refining quality...", 50);
+            expectedRemainingCost = EstimatePassCost(25, null, capDim, origW, origH) * 2.0;
+            if (RunAttempt(null, null, capDim, null, "Gifsicle: Lossless -O3 optimization...", expectedRemainingCost))
+                return FinalizeGifsicle(originalInputPath, outputPath, bestUnderPath!, originalBytes, originalFrames, sw, progress);
+        }
+
+        // 2. Full resolution, all frames, try lossy=25
+        double lossyCost = EstimatePassCost(25, null, capDim, origW, origH);
+        if (RunAttempt(25, null, capDim, null, "Gifsicle: Light lossy (full res)...", lossyCost * 2.0))
+        {
+            plannedTotalSteps = stepIdx + 1;
+            RunAttempt(10, null, capDim, null, "Gifsicle: Refining quality (lossy=10)...", 0.0);
             return FinalizeGifsicle(originalInputPath, outputPath, bestUnderPath!, originalBytes, originalFrames, sw, progress);
         }
 
+        // 3. Probe lossy=100 at full resolution to see if scaling is required
         string lossyMaxProbe = Path.Combine(workDir, $"g_{attemptIdx++}.gif");
-        progress?.Report(new("Gifsicle: Probing lossy range...", 42));
-        if (GifsicleRunner.Run(workingInput, lossyMaxProbe, optimizeLevel: 3, lossy: 100, maxDimension: capDim, cancellationToken: ct))
+        stepIdx++;
+        double probeCost = EstimatePassCost(100, null, capDim, origW, origH);
+        double probeRemainingAfter = probeCost * 2.5;
+        double probeExpectedSec = secPerCost > 0 ? Math.Max(0.4, probeCost * secPerCost) : -1.0;
+        var probeSw = Stopwatch.StartNew();
+
+        void EmitProbeTick()
+        {
+            double elapsed = probeSw.Elapsed.TotalSeconds;
+            double frac = probeExpectedSec > 0 ? Math.Min(0.94, elapsed / probeExpectedSec) : Math.Min(0.75, 1.0 - Math.Exp(-elapsed / 12.0));
+            double? eta = probeExpectedSec > 0 ? Math.Max(0.2, probeExpectedSec - elapsed) + probeRemainingAfter * secPerCost : null;
+            double totalEst = Math.Max(completedWeight + probeCost + probeRemainingAfter, 0.01);
+            double pct = 6.0 + 92.0 * ((completedWeight + probeCost * frac) / totalEst);
+            progress?.Report(new CompressionProgress("Gifsicle: Probing lossy range (100)...", Math.Clamp(pct, 6.0, 98.0), eta, secPerCost <= 0, stepIdx, plannedTotalSteps, $"Pass {stepIdx}/{plannedTotalSteps}"));
+        }
+
+        EmitProbeTick();
+        using var probeTimer = new Timer(_ => EmitProbeTick(), null, TimeSpan.FromMilliseconds(220), TimeSpan.FromMilliseconds(220));
+        bool probeOk;
+        try
+        {
+            probeOk = GifsicleRunner.Run(workingInput, lossyMaxProbe, optimizeLevel: 3, lossy: 100, maxDimension: capDim, cancellationToken: ct);
+        }
+        finally
+        {
+            probeTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            probeSw.Stop();
+        }
+
+        double probeSec = Math.Max(0.15, probeSw.Elapsed.TotalSeconds);
+        double probeRate = probeSec / Math.Max(0.08, probeCost);
+        secPerCost = secPerCost <= 0 ? probeRate : (secPerCost * 0.35 + probeRate * 0.65);
+        completedWeight += probeCost;
+
+        if (probeOk)
         {
             long probeLen = new FileInfo(lossyMaxProbe).Length;
             if (probeLen <= targetBytes)
@@ -302,12 +442,15 @@ public static class GifCompressor
                 bestUnderLen = probeLen;
                 bestUnderPath = lossyMaxProbe;
 
-                // Binary search lossy in [25, 100] at full resolution to land closest to targetBytes!
+                // Binary search lossy in [25, 100] at full resolution to land closest to targetBytes
                 int lo = 25, hi = 100;
-                for (int i = 0; i < 4; i++)
+                const int maxLossySteps = 3;
+                plannedTotalSteps = stepIdx + maxLossySteps;
+                for (int i = 0; i < maxLossySteps; i++)
                 {
                     int mid = (lo + hi) / 2;
-                    bool fits = RunAttempt(mid, null, capDim, null, $"Gifsicle: Matching target (lossy={mid})...", 45 + i * 11);
+                    double remCost = (maxLossySteps - 1 - i) * probeCost;
+                    bool fits = RunAttempt(mid, null, capDim, null, $"Gifsicle: Matching target (lossy={mid})...", remCost);
                     if (fits)
                     {
                         hi = mid;
@@ -321,20 +464,24 @@ public static class GifCompressor
                 return FinalizeGifsicle(originalInputPath, outputPath, bestUnderPath!, originalBytes, originalFrames, sw, progress);
             }
 
-            // 3. Still > targetBytes even at lossy=100 -> binary search scale using sqrt estimate!
+            // 4. Still > targetBytes even at lossy=100 -> binary search scale using sqrt estimate
             double estScale = Math.Clamp(Math.Sqrt((double)targetBytes / probeLen) * 1.05, 0.25, 0.96);
             double loS = Math.Max(0.20, estScale * 0.55);
             double hiS = Math.Min(0.99, estScale * 1.35);
 
-            // Ensure lower bound fits
-            if (RunAttempt(35, loS, null, null, $"Gifsicle: Scaling to {(int)(loS * 100)}%...", 52))
+            const int maxScaleIters = 4;
+            double avgScaleCost = EstimatePassCost(35, estScale, null, origW, origH);
+            plannedTotalSteps = stepIdx + 1 + maxScaleIters;
+
+            if (RunAttempt(35, loS, null, null, $"Gifsicle: Scaling to {(int)(loS * 100)}%...", maxScaleIters * avgScaleCost))
             {
-                for (int i = 0; i < 5; i++)
+                for (int i = 0; i < maxScaleIters; i++)
                 {
                     double midS = (loS + hiS) * 0.5;
                     if (Math.Abs(hiS - loS) < 0.015) break;
 
-                    bool fits = RunAttempt(35, midS, null, null, $"Gifsicle: Auto-matching {options.LimitLabel} ({(int)(midS * 100)}%)...", 56 + i * 8);
+                    double remCost = (maxScaleIters - 1 - i) * EstimatePassCost(35, midS, null, origW, origH);
+                    bool fits = RunAttempt(35, midS, null, null, $"Gifsicle: Auto-matching {options.LimitLabel} ({(int)(midS * 100)}%)...", remCost);
                     if (fits)
                     {
                         loS = midS;
@@ -346,17 +493,18 @@ public static class GifCompressor
                     }
                 }
 
-                // If we have >5% headroom, try lighter lossy=15 at winning scale to get even closer to 20 MB!
+                // If we have >5% headroom, try lighter lossy=15 at winning scale to get even closer to target
                 if (bestUnderLen < targetBytes * 0.95)
                 {
-                    RunAttempt(15, loS, null, null, "Gifsicle: Maximizing quality...", 94);
+                    plannedTotalSteps = stepIdx + 1;
+                    RunAttempt(15, loS, null, null, "Gifsicle: Maximizing quality...", 0.0);
                 }
 
                 return FinalizeGifsicle(originalInputPath, outputPath, bestUnderPath!, originalBytes, originalFrames, sw, progress);
             }
         }
 
-        // If Gifsicle couldn't fit even at low scale (e.g. needs frame decimation), fall through to Magick+Gifsicle
+        // Fallback to Magick if Gifsicle couldn't fit even at low scale
         return null;
     }
 

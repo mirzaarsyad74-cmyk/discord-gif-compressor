@@ -2,14 +2,42 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <Application.Resources>
-        <SolidColorBrush x:Key="BgBrush" Color="#0F172A" />
-        <SolidColorBrush x:Key="CardBrush" Color="#1B2336" />
-        <SolidColorBrush x:Key="MutedBrush" Color="#272F42" />
-        <SolidColorBrush x:Key="BorderBrushColor" Color="#475569" />
+        <!-- Obsidian OLED + Discord Blurple + Electric Emerald Design Tokens -->
+        <SolidColorBrush x:Key="BgBrush" Color="#0A0F1C" />
+        <SolidColorBrush x:Key="SurfaceBrush" Color="#101828" />
+        <SolidColorBrush x:Key="CardBrush" Color="#141E30" />
+        <SolidColorBrush x:Key="ElevatedBrush" Color="#1B273D" />
+        <SolidColorBrush x:Key="HoverBrush" Color="#24334E" />
+        <SolidColorBrush x:Key="BorderBrushColor" Color="#263349" />
+        <SolidColorBrush x:Key="BorderStrongBrush" Color="#374966" />
+
         <SolidColorBrush x:Key="AccentBrush" Color="#22C55E" />
         <SolidColorBrush x:Key="AccentHoverBrush" Color="#16A34A" />
+        <SolidColorBrush x:Key="AccentSoftBrush" Color="#123026" />
+        <SolidColorBrush x:Key="AccentBorderBrush" Color="#1F6F4A" />
+
+        <SolidColorBrush x:Key="BlurpleBrush" Color="#5865F2" />
+        <SolidColorBrush x:Key="BlurpleSoftBrush" Color="#1C2142" />
+        <SolidColorBrush x:Key="BlurpleBorderBrush" Color="#3E499E" />
+
         <SolidColorBrush x:Key="FgBrush" Color="#F8FAFC" />
-        <SolidColorBrush x:Key="MutedFgBrush" Color="#94A3B8" />
+        <SolidColorBrush x:Key="SecondaryFgBrush" Color="#CBD5E1" />
+        <SolidColorBrush x:Key="MutedFgBrush" Color="#8898B0" />
+
+        <SolidColorBrush x:Key="WarningBrush" Color="#F59E0B" />
+        <SolidColorBrush x:Key="WarningSoftBrush" Color="#2F2310" />
         <SolidColorBrush x:Key="ErrorBrush" Color="#EF4444" />
+        <SolidColorBrush x:Key="ErrorSoftBrush" Color="#30151A" />
+
+        <LinearGradientBrush x:Key="ActiveBarGradient" StartPoint="0,0" EndPoint="1,0">
+            <GradientStop Color="#5865F2" Offset="0" />
+            <GradientStop Color="#38BDF8" Offset="0.52" />
+            <GradientStop Color="#22C55E" Offset="1" />
+        </LinearGradientBrush>
+
+        <LinearGradientBrush x:Key="DoneBarGradient" StartPoint="0,0" EndPoint="1,0">
+            <GradientStop Color="#16A34A" Offset="0" />
+            <GradientStop Color="#22C55E" Offset="1" />
+        </LinearGradientBrush>
     </Application.Resources>
 </Application>

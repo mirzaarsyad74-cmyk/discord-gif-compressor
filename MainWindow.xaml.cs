@@ -4,11 +4,12 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
@@ -16,12 +17,19 @@ namespace DiscordGifCompressor;
 
 public sealed class GifJobItem : INotifyPropertyChanged
 {
-    private string _statusText = "Queued...";
+    private string _statusText = "Waiting in queue...";
     private string _detailsText = "";
-    private Brush _statusBrush = new SolidColorBrush(Color.FromRgb(148, 163, 184));
-    private Brush _barBrush = new SolidColorBrush(Color.FromRgb(34, 197, 94));
+    private string _statusBadgeText = "QUEUED";
+    private string _savingsBadgeText = "";
+    private Visibility _showSavingsBadge = Visibility.Collapsed;
+    private Brush _statusBrush = new SolidColorBrush(Color.FromRgb(136, 152, 176));
+    private Brush _barBrush = new SolidColorBrush(Color.FromRgb(88, 101, 242));
+    private Brush _cardBorderBrush = new SolidColorBrush(Color.FromRgb(38, 51, 73));
+    private Brush _badgeBgBrush = new SolidColorBrush(Color.FromRgb(27, 39, 61));
+    private Brush _badgeFgBrush = new SolidColorBrush(Color.FromRgb(148, 163, 184));
     private Visibility _showOpenButton = Visibility.Collapsed;
-    private Visibility _showProgressBar = Visibility.Visible;
+    private Visibility _showCancelButton = Visibility.Collapsed;
+    private string _progressStateTag = "Idle";
     private double _progressValue;
     private double _animatedProgressValue;
     private string _etaText = "";
@@ -30,6 +38,7 @@ public sealed class GifJobItem : INotifyPropertyChanged
 
     public required string InputPath { get; init; }
     public required string FileName { get; init; }
+    public CancellationTokenSource? Cts { get; set; }
 
     public string OutputPath
     {
@@ -42,7 +51,7 @@ public sealed class GifJobItem : INotifyPropertyChanged
         get => _progressValue;
         set
         {
-            _progressValue = value;
+            _progressValue = Math.Clamp(value, 0, 100);
             OnPropertyChanged();
             UpdateProgressLabel();
         }
@@ -51,7 +60,7 @@ public sealed class GifJobItem : INotifyPropertyChanged
     public double AnimatedProgressValue
     {
         get => _animatedProgressValue;
-        set { _animatedProgressValue = value; OnPropertyChanged(); }
+        set { _animatedProgressValue = Math.Clamp(value, 0, 100); OnPropertyChanged(); }
     }
 
     public string EtaText
@@ -65,22 +74,52 @@ public sealed class GifJobItem : INotifyPropertyChanged
         }
     }
 
-    private void UpdateProgressLabel()
+    public string ProgressStateTag
     {
-        string pct = $"{(int)Math.Round(_progressValue)}%";
-        ProgressPercentText = string.IsNullOrEmpty(_etaText) ? pct : $"{pct} • {_etaText}";
+        get => _progressStateTag;
+        set { _progressStateTag = value; OnPropertyChanged(); }
+    }
+
+    public string StatusBadgeText
+    {
+        get => _statusBadgeText;
+        set { _statusBadgeText = value; OnPropertyChanged(); }
+    }
+
+    public string SavingsBadgeText
+    {
+        get => _savingsBadgeText;
+        set { _savingsBadgeText = value; OnPropertyChanged(); }
+    }
+
+    public Visibility ShowSavingsBadge
+    {
+        get => _showSavingsBadge;
+        set { _showSavingsBadge = value; OnPropertyChanged(); }
+    }
+
+    public Brush BadgeBgBrush
+    {
+        get => _badgeBgBrush;
+        set { _badgeBgBrush = value; OnPropertyChanged(); }
+    }
+
+    public Brush BadgeFgBrush
+    {
+        get => _badgeFgBrush;
+        set { _badgeFgBrush = value; OnPropertyChanged(); }
+    }
+
+    public Brush CardBorderBrush
+    {
+        get => _cardBorderBrush;
+        set { _cardBorderBrush = value; OnPropertyChanged(); }
     }
 
     public string ProgressPercentText
     {
         get => _progressPercentText;
         private set { _progressPercentText = value; OnPropertyChanged(); }
-    }
-
-    public Visibility ShowProgressBar
-    {
-        get => _showProgressBar;
-        set { _showProgressBar = value; OnPropertyChanged(); }
     }
 
     public string StatusText
@@ -113,6 +152,18 @@ public sealed class GifJobItem : INotifyPropertyChanged
         set { _showOpenButton = value; OnPropertyChanged(); }
     }
 
+    public Visibility ShowCancelButton
+    {
+        get => _showCancelButton;
+        set { _showCancelButton = value; OnPropertyChanged(); }
+    }
+
+    private void UpdateProgressLabel()
+    {
+        string pct = $"{(int)Math.Round(_progressValue)}%";
+        ProgressPercentText = string.IsNullOrEmpty(_etaText) ? pct : $"{pct} • {_etaText}";
+    }
+
     public event PropertyChangedEventHandler? PropertyChanged;
 
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>
@@ -121,6 +172,12 @@ public sealed class GifJobItem : INotifyPropertyChanged
 
 public partial class MainWindow : Window
 {
+    private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
     private sealed record OptionItem<T>(string Label, T Value)
     {
         public override string ToString() => Label;
@@ -130,12 +187,37 @@ public partial class MainWindow : Window
     private readonly Queue<(GifJobItem Item, CompressionOptions Options)> _queue = [];
     private readonly string[] _startupArgs;
     private bool _isProcessing;
+    private bool _cancelBatchRequested;
 
     private static readonly Brush AccentBrush = new SolidColorBrush(Color.FromRgb(34, 197, 94));
+    private static readonly Brush AccentSoftBrush = new SolidColorBrush(Color.FromRgb(18, 48, 38));
+    private static readonly Brush AccentBorderBrush = new SolidColorBrush(Color.FromRgb(31, 111, 74));
+    private static readonly Brush InfoBrush = new SolidColorBrush(Color.FromRgb(129, 140, 248));
+    private static readonly Brush BlurpleSoftBrush = new SolidColorBrush(Color.FromRgb(28, 33, 66));
+    private static readonly Brush BlurpleBorderBrush = new SolidColorBrush(Color.FromRgb(62, 73, 158));
+    private static readonly Brush WarningBrush = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+    private static readonly Brush WarningSoftBrush = new SolidColorBrush(Color.FromRgb(47, 35, 16));
     private static readonly Brush ErrorBrush = new SolidColorBrush(Color.FromRgb(239, 68, 68));
-    private static readonly Brush DefaultBorderBrush = new SolidColorBrush(Color.FromRgb(71, 85, 105));
-    private static readonly Brush DefaultCardBrush = new SolidColorBrush(Color.FromRgb(27, 35, 54));
-    private static readonly Brush DragActiveCardBrush = new SolidColorBrush(Color.FromRgb(22, 46, 40));
+    private static readonly Brush ErrorSoftBrush = new SolidColorBrush(Color.FromRgb(48, 21, 26));
+    private static readonly Brush DefaultBorderBrush = new SolidColorBrush(Color.FromRgb(55, 73, 102));
+    private static readonly Brush DefaultCardBrush = new SolidColorBrush(Color.FromRgb(20, 30, 48));
+    private static readonly Brush DragActiveCardBrush = new SolidColorBrush(Color.FromRgb(16, 42, 34));
+    private static readonly Brush SubtleBorderBrush = new SolidColorBrush(Color.FromRgb(38, 51, 73));
+
+    private static readonly LinearGradientBrush ActiveGradient = new(
+        [
+            new GradientStop(Color.FromRgb(88, 101, 242), 0.0),
+            new GradientStop(Color.FromRgb(56, 189, 248), 0.52),
+            new GradientStop(Color.FromRgb(34, 197, 94), 1.0)
+        ],
+        new Point(0, 0), new Point(1, 0));
+
+    private static readonly LinearGradientBrush DoneGradient = new(
+        [
+            new GradientStop(Color.FromRgb(22, 163, 74), 0.0),
+            new GradientStop(Color.FromRgb(34, 197, 94), 1.0)
+        ],
+        new Point(0, 0), new Point(1, 0));
 
     public MainWindow(string[] startupArgs)
     {
@@ -187,6 +269,30 @@ public partial class MainWindow : Window
         Loaded += MainWindow_Loaded;
     }
 
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        EnableDarkTitleBar();
+    }
+
+    private void EnableDarkTitleBar()
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            int enabled = 1;
+            if (DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref enabled, sizeof(int)) != 0)
+            {
+                DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref enabled, sizeof(int));
+            }
+        }
+        catch
+        {
+            // Older OS fallback
+        }
+    }
+
     private void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
         if (_startupArgs.Length > 0)
@@ -204,9 +310,9 @@ public partial class MainWindow : Window
             {
                 TargetMbBox.Text = mb.ToString("0.##", CultureInfo.InvariantCulture);
             }
-            if (FooterStatus != null)
+            if (FooterStatus != null && !_isProcessing)
             {
-                FooterStatus.Text = $"Target: under {cfg.LimitLabel}" + (cfg.MaxDimension > 0 ? $" (max {cfg.MaxDimension}px)" : "");
+                FooterStatus.Text = $"Ready • Target under {cfg.LimitLabel}" + (cfg.MaxDimension > 0 ? $" (max {cfg.MaxDimension}px)" : "");
             }
         }
     }
@@ -219,7 +325,6 @@ public partial class MainWindow : Window
 
         if (double.TryParse(TargetMbBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double customMb) && customMb > 0.05)
         {
-            // Keep tiny 0.15 MB safety margin when user enters exact round number like 20
             double effectiveMb = Math.Abs(customMb - Math.Round(customMb)) < 0.001 && customMb >= 5
                 ? customMb - 0.15
                 : customMb;
@@ -288,6 +393,19 @@ public partial class MainWindow : Window
         BrowseFiles();
     }
 
+    private void BrowseFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Select folder containing GIF files"
+        };
+        if (dialog.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dialog.FolderName))
+        {
+            EnqueuePaths([dialog.FolderName]);
+        }
+    }
+
     private void BrowseFiles()
     {
         var dialog = new OpenFileDialog
@@ -324,7 +442,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        EmptyStateText.Visibility = Visibility.Collapsed;
+        EmptyStatePanel.Visibility = Visibility.Collapsed;
         var options = BuildCurrentOptions();
 
         foreach (string gif in gifFiles.Distinct(StringComparer.OrdinalIgnoreCase))
@@ -348,79 +466,54 @@ public partial class MainWindow : Window
     private async Task ProcessQueueAsync()
     {
         _isProcessing = true;
+        _cancelBatchRequested = false;
         int totalBatch = _queue.Count;
         int completedCount = 0;
 
+        CancelAllBtn.Visibility = Visibility.Visible;
+        ClearListBtn.IsEnabled = false;
         OverallProgressBar.Visibility = Visibility.Visible;
-        OverallProgressBar.BeginAnimation(ProgressBar.ValueProperty, null);
+        OverallProgressBar.Foreground = ActiveGradient;
+        OverallProgressBar.Tag = "Active";
         OverallProgressBar.Value = 0;
+        OverallPercentText.Foreground = InfoBrush;
         OverallPercentText.Text = "0%";
 
         GifJobItem? activeItem = null;
-        double activeMilestoneCeiling = 15;
-        var batchSw = Stopwatch.StartNew();
-        var jobSw = new Stopwatch();
-        double smoothedEtaSec = -1;
-        double smoothedItemEta = -1;
-        double smoothedBatchEta = -1;
+        double? activeEtaRemaining = null;
+        bool activeCalibrating = true;
 
-        // 30ms UI timer for silky progress interpolation + live ETA updates
-        var uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
-        uiTimer.Tick += (_, _) =>
+        // Lightweight visual easing timer (NEVER fabricates fake progress ahead of real engine reports)
+        var easeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        easeTimer.Tick += (_, _) =>
         {
             if (activeItem == null) return;
 
-            // Gentle creep only within the current stage ceiling so progress never falsely jumps to 90%
-            if (activeItem.ProgressValue < activeMilestoneCeiling)
-            {
-                activeItem.ProgressValue = Math.Min(activeMilestoneCeiling, activeItem.ProgressValue + 0.04);
-            }
-
-            // Smoothly ease AnimatedProgressValue toward ProgressValue
             double diff = activeItem.ProgressValue - activeItem.AnimatedProgressValue;
-            if (Math.Abs(diff) < 0.15)
-            if (Math.Abs(diff) < 0.1)
+            if (Math.Abs(diff) < 0.08)
                 activeItem.AnimatedProgressValue = activeItem.ProgressValue;
             else
-                activeItem.AnimatedProgressValue += diff * 0.22;
+                activeItem.AnimatedProgressValue += diff * 0.25;
 
-            // Gentle creep while a long Gifsicle pass is running so bar & ETA stay alive
-            if (activeItem.ProgressValue >= 20 && activeItem.ProgressValue < 93)
-            {
-                activeItem.ProgressValue = Math.Min(93, activeItem.ProgressValue + 0.03);
-            }
             double overall = ((completedCount + activeItem.AnimatedProgressValue / 100.0) / Math.Max(1, totalBatch)) * 100.0;
+            overall = Math.Clamp(overall, 0, 100);
             OverallProgressBar.Value = overall;
 
-            double elapsedSec = jobSw.Elapsed.TotalSeconds;
-            if (activeItem.ProgressValue >= 12 && activeItem.ProgressValue < 99.5 && elapsedSec >= 1.2)
-            double jobElapsed = jobSw.Elapsed.TotalSeconds;
-            if (activeItem.ProgressValue >= 15 && activeItem.ProgressValue < 99 && jobElapsed >= 2.0)
+            if (!activeCalibrating && activeEtaRemaining.HasValue && activeEtaRemaining.Value >= 0.4 && overall < 99.5)
             {
-                double rawEta = elapsedSec * (100.0 - activeItem.ProgressValue) / activeItem.ProgressValue;
-                smoothedEtaSec = smoothedEtaSec < 0 ? rawEta : (smoothedEtaSec * 0.85 + rawEta * 0.15);
-                string etaStr = FormatEta(smoothedEtaSec);
-                activeItem.EtaText = $"ETA {etaStr}";
-                double rawItemEta = jobElapsed * (100.0 - activeItem.ProgressValue) / activeItem.ProgressValue;
-                smoothedItemEta = smoothedItemEta < 0 ? rawItemEta : (smoothedItemEta * 0.88 + rawItemEta * 0.12);
-                activeItem.EtaText = $"ETA {FormatEta(smoothedItemEta)}";
-
-                double overall = ((completedCount + activeItem.AnimatedProgressValue / 100.0) / Math.Max(1, totalBatch)) * 100.0;
-                OverallProgressBar.Value = overall;
-                OverallPercentText.Text = $"{(int)Math.Round(overall)}% • ETA {etaStr}";
-                double batchElapsed = batchSw.Elapsed.TotalSeconds;
-                double rawBatchEta = overall > 1.0 ? batchElapsed * (100.0 - overall) / overall : smoothedItemEta * totalBatch;
-                smoothedBatchEta = smoothedBatchEta < 0 ? rawBatchEta : (smoothedBatchEta * 0.88 + rawBatchEta * 0.12);
-                OverallPercentText.Text = $"{(int)Math.Round(overall)}% • ETA {FormatEta(smoothedBatchEta)}";
+                int remainingJobs = Math.Max(0, _queue.Count);
+                // Rough remaining time across batch uses active job ETA (accurate) + average if queued
+                string etaSuffix = remainingJobs == 0
+                    ? $"ETA {FormatEta(activeEtaRemaining.Value)}"
+                    : $"item ETA {FormatEta(activeEtaRemaining.Value)}";
+                OverallPercentText.Text = $"{(int)Math.Round(overall)}% • {etaSuffix}";
             }
             else
             {
-                double overall = ((completedCount + activeItem.AnimatedProgressValue / 100.0) / Math.Max(1, totalBatch)) * 100.0;
-                OverallProgressBar.Value = overall;
                 OverallPercentText.Text = $"{(int)Math.Round(overall)}%";
             }
         };
-        uiTimer.Start();
+        easeTimer.Start();
 
         try
         {
@@ -428,26 +521,60 @@ public partial class MainWindow : Window
             {
                 totalBatch = Math.Max(totalBatch, completedCount + _queue.Count + 1);
                 var (item, options) = _queue.Dequeue();
+
+                if (_cancelBatchRequested)
+                {
+                    MarkCancelled(item);
+                    completedCount++;
+                    continue;
+                }
+
                 activeItem = item;
-                smoothedEtaSec = -1;
-                activeMilestoneCeiling = 22;
-                smoothedItemEta = -1;
-                jobSw.Restart();
-                item.EtaText = "Calculating ETA...";
-                item.EtaText = "Estimating...";
+                activeEtaRemaining = null;
+                activeCalibrating = true;
+
+                item.Cts = new CancellationTokenSource();
+                item.StatusBadgeText = "RUNNING";
+                item.BadgeBgBrush = BlurpleSoftBrush;
+                item.BadgeFgBrush = InfoBrush;
+                item.CardBorderBrush = BlurpleBorderBrush;
+                item.StatusBrush = InfoBrush;
+                item.BarBrush = ActiveGradient;
+                item.ProgressStateTag = "Active";
+                item.ShowCancelButton = Visibility.Visible;
+                item.EtaText = "Measuring...";
                 FooterStatus.Text = $"Compressing {item.FileName} ({completedCount + 1}/{totalBatch})...";
 
                 var progress = new Progress<CompressionProgress>(p =>
                 {
                     item.StatusText = p.Message;
-                    if (p.Percent > item.ProgressValue)
+                    if (!string.IsNullOrEmpty(p.StageLabel))
+                        item.StatusBadgeText = p.StageLabel.ToUpperInvariant();
+
+                    if (p.Percent > item.ProgressValue || p.Percent >= 100)
                         item.ProgressValue = p.Percent;
-                    activeMilestoneCeiling = Math.Min(96, Math.Max(activeMilestoneCeiling, p.Percent + 8));
+
+                    activeCalibrating = p.IsCalibrating;
+                    activeEtaRemaining = p.EstimatedRemainingSeconds;
+
+                    if (p.Percent >= 99.5)
+                        item.EtaText = "";
+                    else if (p.IsCalibrating)
+                        item.EtaText = "Measuring...";
+                    else if (p.EstimatedRemainingSeconds.HasValue && p.EstimatedRemainingSeconds.Value >= 0.4)
+                        item.EtaText = $"ETA {FormatEta(p.EstimatedRemainingSeconds.Value)}";
+                    else
+                        item.EtaText = "";
                 });
 
-                var result = await GifCompressor.CompressAsync(item.InputPath, options, progress);
+                var result = await GifCompressor.CompressAsync(item.InputPath, options, progress, item.Cts.Token);
+                item.Cts.Dispose();
+                item.Cts = null;
+                item.ShowCancelButton = Visibility.Collapsed;
+                item.ProgressStateTag = "Idle";
                 completedCount++;
                 activeItem = null;
+                activeEtaRemaining = null;
 
                 item.EtaText = "";
                 item.ProgressValue = 100;
@@ -458,31 +585,72 @@ public partial class MainWindow : Window
                     item.OutputPath = result.OutputPath;
                     item.StatusText = result.Summary;
                     item.DetailsText = $"{result.OutputWidth}×{result.OutputHeight} • {result.OutputFrames}/{result.OriginalFrames} frames • {Path.GetFileName(result.OutputPath)}";
+                    item.StatusBadgeText = "DONE";
+                    item.BadgeBgBrush = AccentSoftBrush;
+                    item.BadgeFgBrush = AccentBrush;
+                    item.CardBorderBrush = AccentBorderBrush;
                     item.StatusBrush = AccentBrush;
-                    item.BarBrush = AccentBrush;
+                    item.BarBrush = DoneGradient;
                     item.ShowOpenButton = Visibility.Visible;
+
+                    if (result.OriginalBytes > 0 && result.CompressedBytes < result.OriginalBytes)
+                    {
+                        double savedPct = (1.0 - (double)result.CompressedBytes / result.OriginalBytes) * 100.0;
+                        item.SavingsBadgeText = $"-{savedPct:F0}%";
+                        item.ShowSavingsBadge = Visibility.Visible;
+                    }
+                }
+                else if (string.Equals(result.Summary, "Cancelled", StringComparison.OrdinalIgnoreCase))
+                {
+                    MarkCancelled(item);
                 }
                 else
                 {
                     item.StatusText = $"{result.Summary}: {result.ErrorMessage}";
+                    item.StatusBadgeText = "ERROR";
+                    item.BadgeBgBrush = ErrorSoftBrush;
+                    item.BadgeFgBrush = ErrorBrush;
+                    item.CardBorderBrush = ErrorBrush;
                     item.StatusBrush = ErrorBrush;
                     item.BarBrush = ErrorBrush;
                 }
 
+                // Exact sync — no conflicting WPF DoubleAnimation!
                 double donePct = (double)completedCount / Math.Max(1, totalBatch) * 100.0;
-                OverallProgressBar.BeginAnimation(ProgressBar.ValueProperty,
-                    new DoubleAnimation(donePct, TimeSpan.FromMilliseconds(220)));
+                OverallProgressBar.Value = donePct;
                 OverallPercentText.Text = $"{(int)Math.Round(donePct)}%";
             }
 
-            FooterStatus.Text = "Done! Ready for more GIFs.";
-            OverallPercentText.Text = "100%";
+            OverallProgressBar.Tag = "Idle";
+            OverallProgressBar.Foreground = _cancelBatchRequested ? WarningBrush : DoneGradient;
+            OverallProgressBar.Value = 100;
+            OverallPercentText.Foreground = _cancelBatchRequested ? WarningBrush : AccentBrush;
+            OverallPercentText.Text = _cancelBatchRequested ? "Cancelled" : "100%";
+            FooterStatus.Text = _cancelBatchRequested
+                ? "Batch cancelled. Ready for more GIFs."
+                : "Done! All GIFs processed and saved.";
         }
         finally
         {
-            uiTimer.Stop();
+            easeTimer.Stop();
+            CancelAllBtn.Visibility = Visibility.Collapsed;
+            ClearListBtn.IsEnabled = true;
             _isProcessing = false;
         }
+    }
+
+    private static void MarkCancelled(GifJobItem item)
+    {
+        item.ProgressStateTag = "Idle";
+        item.ShowCancelButton = Visibility.Collapsed;
+        item.EtaText = "";
+        item.StatusBadgeText = "CANCELLED";
+        item.BadgeBgBrush = WarningSoftBrush;
+        item.BadgeFgBrush = WarningBrush;
+        item.CardBorderBrush = SubtleBorderBrush;
+        item.StatusBrush = WarningBrush;
+        item.BarBrush = WarningBrush;
+        item.StatusText = "Cancelled by user.";
     }
 
     private static string FormatEta(double seconds)
@@ -494,6 +662,24 @@ public partial class MainWindow : Window
         return $"{m}m {rem:D2}s";
     }
 
+    private void CancelJob_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is GifJobItem item)
+        {
+            item.StatusText = "Cancelling...";
+            item.Cts?.Cancel();
+        }
+    }
+
+    private void CancelAll_Click(object sender, RoutedEventArgs e)
+    {
+        _cancelBatchRequested = true;
+        foreach (var item in _items)
+        {
+            item.Cts?.Cancel();
+        }
+    }
+
     private void OpenOutputFolder_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button btn && btn.Tag is string path && File.Exists(path))
@@ -502,14 +688,24 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OpenOutputFile_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is string path && File.Exists(path))
+        {
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        }
+    }
+
     private void ClearList_Click(object sender, RoutedEventArgs e)
     {
         if (_isProcessing) return;
         _items.Clear();
-        EmptyStateText.Visibility = Visibility.Visible;
+        EmptyStatePanel.Visibility = Visibility.Visible;
         OverallProgressBar.Visibility = Visibility.Collapsed;
         OverallProgressBar.Value = 0;
         OverallPercentText.Text = "";
-        FooterStatus.Text = "Ready";
+        FooterStatus.Text = PresetCombo.SelectedItem is PresetConfig cfg
+            ? $"Ready • Target under {cfg.LimitLabel}"
+            : "Ready";
     }
 }
